@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import date
 
 from agent import clock, clubdb, corpus_read, db, identities, oliver
 from agent.club import meeting_campaign, meeting_rules
@@ -130,6 +131,18 @@ async def send_reading_checkin_email(
 MEETING_OUTREACH_HOUR = 9  # America/Chicago
 
 
+def outreach_key(meeting_id: int, kind: str, slug: str, today: date) -> str:
+    """The outbox key for one outreach email: one of a kind, per member, per meeting, per club day.
+
+    The day is what makes a key unrepeatable. The key used to end in the member's ask count, and the
+    outbox refuses a key it has already seen with a different body (every body is newly composed).
+    When the counts for a meeting were set back to 0, each morning's kickoff took the key of an
+    email delivered weeks before, so no roll call went out for a fortnight (issue #108). The run is
+    once a day, and `outreach_plan` holds the floor between asks, so the day is enough.
+    """
+    return f"email:meeting-outreach:{meeting_id}:{kind}:{slug}:{today.isoformat()}"
+
+
 async def run(meeting: dict, status: dict) -> int:
     """Autonomous per-member meeting prep: roll call until attendance is answered, then reading
     check-ins until finished — email only, no admin needed.
@@ -140,8 +153,10 @@ async def run(meeting: dict, status: dict) -> int:
     record the `attendance_request` / `reading_request` event. Returns the number of emails sent.
     """
     campaign = await asyncio.to_thread(meeting_campaign.snapshot)
-    plan = meeting_campaign.outreach_plan(campaign, today=clock.club_now().date())
+    today = clock.club_now().date()
+    plan = meeting_campaign.outreach_plan(campaign, today=today)
     posted = 0
+    failed: list[str] = []
     for cand in plan:
         slug = cand["memberSlug"]
         member = corpus_read.find_member(slug)
@@ -150,28 +165,20 @@ async def run(meeting: dict, status: dict) -> int:
         reach = cand["mustReach"] or await asyncio.to_thread(oliver.decide_outreach, cand)
         if not reach:
             continue
+        key = outreach_key(meeting["meetingId"], cand["kind"], slug, today)
         try:
             if cand["kind"] == "attendance":
-                sent = await send_roll_call_email(
-                    member,
-                    status,
-                    idempotency_key=(
-                        f"email:meeting-outreach:{meeting['meetingId']}:attendance:"
-                        f"{slug}:{cand['asksSoFar']}"
-                    ),
-                )
+                sent = await send_roll_call_email(member, status, idempotency_key=key)
             else:
                 sent = await send_reading_checkin_email(
                     member,
                     meeting,
                     note="Automated reading check-in.",
-                    idempotency_key=(
-                        f"email:meeting-outreach:{meeting['meetingId']}:reading:"
-                        f"{slug}:{cand['asksSoFar']}"
-                    ),
+                    idempotency_key=key,
                 )
         except Exception:
             log.exception("meeting outreach (%s) failed for %s", cand["kind"], slug)
+            failed.append(f"{slug} ({cand['kind']})")
             continue
         if sent:
             db.add_activity(
@@ -182,4 +189,13 @@ async def run(meeting: dict, status: dict) -> int:
                 f"Meeting: {meeting['meetingKey']}",
             )
             posted += 1
+    if failed:
+        # One warning a run, so a morning where the emails did not go out shows in Oliver's health
+        # (warnings in 7 days) and in #oliver-log, not only as tracebacks in oliver.err.
+        db.add_activity(
+            "warning",
+            "Meeting outreach failed",
+            f"{len(failed)} of {len(plan)} meeting-prep emails were not sent: "
+            f"{', '.join(failed)}\nMeeting: {meeting['meetingKey']}\nSee oliver.err.",
+        )
     return posted
