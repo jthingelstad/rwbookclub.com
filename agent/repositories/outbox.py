@@ -41,6 +41,17 @@ def by_key(connect: Connect, idempotency_key: str) -> dict | None:
     return dict(row) if row else None
 
 
+def by_key_prefix(connect: Connect, prefix: str) -> list[dict]:
+    """Every row whose key starts with `prefix`, newest first."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM outbox_messages WHERE substr(idempotency_key, 1, ?) = ? "
+            "ORDER BY id DESC",
+            (len(prefix), prefix),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def pending(connect: Connect, *, limit: int, now: str) -> list[dict]:
     with connect() as conn:
         rows = conn.execute(

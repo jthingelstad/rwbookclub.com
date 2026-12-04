@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime
 
 from agent import clock, clubdb, corpus_read, db, identities, oliver
 from agent.club import meeting_campaign, meeting_rules
@@ -131,6 +131,10 @@ async def send_reading_checkin_email(
 MEETING_OUTREACH_HOUR = 9  # America/Chicago
 
 
+def _key_prefix(meeting_id: int, kind: str, slug: str) -> str:
+    return f"email:meeting-outreach:{meeting_id}:{kind}:{slug}:"
+
+
 def outreach_key(meeting_id: int, kind: str, slug: str, today: date) -> str:
     """The outbox key for one outreach email: one of a kind, per member, per meeting, per club day.
 
@@ -140,25 +144,43 @@ def outreach_key(meeting_id: int, kind: str, slug: str, today: date) -> str:
     email delivered weeks before, so no roll call went out for a fortnight (issue #108). The run is
     once a day; `outreach_plan` and `_earlier_intent` hold the floor between asks.
     """
-    return f"email:meeting-outreach:{meeting_id}:{kind}:{slug}:{today.isoformat()}"
+    return _key_prefix(meeting_id, kind, slug) + today.isoformat()
 
 
-# An outbox row in one of these states sent nothing and never will: a new email may go.
+# Sent nothing and never will: a new email may go.
 _SPENT = {"dead", "suppressed"}
+# Went, or may have gone: the ask it was, for as long as the floor between asks.
+_WENT = {"delivered", "uncertain"}
+
+
+def _club_day(stamp: str | None) -> date | None:
+    try:
+        return datetime.fromisoformat(stamp or "").astimezone(clock.tz()).date()
+    except ValueError:
+        return None
 
 
 def _earlier_intent(meeting_id: int, kind: str, slug: str, today: date) -> dict | None:
-    """The newest outbox row for this ask inside the floor between asks, today's included.
+    """The outbox row that already is this ask, if there is one.
 
     The member's status is not the only record of an ask. A send that fails on the way out stays in
     the outbox and the hourly drain delivers it, and the drain records no request, so the status
-    still reads "never asked". With a key per day that would let a second email out the next
-    morning. So the outbox is read first: an email that is delivered, or still on its way, is the
-    ask.
+    still reads "never asked". With a key per day that would let a second email out. So the outbox
+    is read first, by what happened to each row and when, not by the day in its key: an email queued
+    on Monday can be delivered on Friday if Oliver was stopped in between.
+
+    - still on its way (any state but the four named above): the ask, whatever its age;
+    - delivered, or uncertain: the ask if that was inside the floor between asks;
+    - dead or suppressed: nothing went.
     """
-    for back in range(meeting_campaign.MIN_DAYS_BETWEEN_OUTREACH):
-        row = db.outbox_by_key(outreach_key(meeting_id, kind, slug, today - timedelta(days=back)))
-        if row and row["status"] not in _SPENT:
+    for row in db.outbox_by_key_prefix(_key_prefix(meeting_id, kind, slug)):
+        state = row["status"]
+        if state in _SPENT:
+            continue
+        if state not in _WENT:
+            return row
+        day = _club_day(row["delivered_at"] or row["updated_at"])
+        if day and (today - day).days < meeting_campaign.MIN_DAYS_BETWEEN_OUTREACH:
             return row
     return None
 

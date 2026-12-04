@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from agent import clock, clubdb, identities, oliver
 from agent.club import meeting_campaign, meeting_rules, outreach
@@ -178,7 +178,12 @@ def test_roll_call_goes_out_again_after_the_ask_counts_are_set_back(fresh_db, mo
 
     assert asyncio.run(outreach.run(meeting, status)) == 1
 
-    with db.connect() as conn:  # the correction: counts and last-asked dates back to nothing
+    with db.connect() as conn:
+        # The outbox stamps rows with the wall clock and the club clock is frozen here: put the
+        # delivery on the first morning, where it happened.
+        stamp = first_morning.astimezone(timezone.utc).isoformat()
+        conn.execute("UPDATE outbox_messages SET delivered_at = ?, updated_at = ?", (stamp, stamp))
+        # The correction: counts and last-asked dates back to nothing.
         conn.execute(
             "UPDATE meeting_member_status SET attendance_asks = 0, last_asked_at = NULL "
             "WHERE meeting_id = ?",
@@ -238,19 +243,27 @@ def test_a_failed_send_is_a_warning_in_olivers_health(fresh_db, monkeypatch):
 # ── an ask the outbox already holds (the drain records no request) ─────────
 
 
-def _held(db, meeting, *, days_ago, status):
-    """An outreach email for jamie from `days_ago`, left in the outbox in `status`."""
+def _held(db, meeting, *, queued_days_ago, status, settled_days_ago=None):
+    """An outreach email for jamie, queued `queued_days_ago`, left in the outbox in `status`.
+    `settled_days_ago` is when it was delivered or last touched (default: the day it was queued)."""
+    settled = queued_days_ago if settled_days_ago is None else settled_days_ago
     key = outreach.outreach_key(
-        meeting["meetingId"], "attendance", "jamie", clock.club_today() - timedelta(days=days_ago)
+        meeting["meetingId"],
+        "attendance",
+        "jamie",
+        clock.club_today() - timedelta(days=queued_days_ago),
     )
     db.enqueue_outbox(
         kind="email",
         payload_json=json.dumps({"to": ["jamie@example.test"], "subject": "Roll call"}),
         idempotency_key=key,
     )
+    stamp = (clock.club_now() - timedelta(days=settled)).astimezone(timezone.utc).isoformat()
     with db.connect() as conn:
         conn.execute(
-            "UPDATE outbox_messages SET status = ? WHERE idempotency_key = ?", (status, key)
+            "UPDATE outbox_messages SET status = ?, updated_at = ?, delivered_at = ? "
+            "WHERE idempotency_key = ?",
+            (status, stamp, stamp if status == "delivered" else None, key),
         )
 
 
@@ -260,7 +273,7 @@ def test_an_email_the_drain_delivered_is_recorded_not_sent_again(fresh_db, monke
     email goes the next morning."""
     db, meeting, status, jamie, _tom, _consulted, sent = _setup(fresh_db, monkeypatch, decide=False)
     mid = meeting["meetingId"]
-    _held(db, meeting, days_ago=1, status="delivered")
+    _held(db, meeting, queued_days_ago=1, status="delivered")
 
     assert asyncio.run(outreach.run(meeting, status)) == 0
 
@@ -272,7 +285,7 @@ def test_an_email_the_drain_delivered_is_recorded_not_sent_again(fresh_db, monke
 def test_an_email_still_on_its_way_is_left_to_the_outbox(fresh_db, monkeypatch):
     db, meeting, status, jamie, _tom, _consulted, sent = _setup(fresh_db, monkeypatch, decide=False)
     mid = meeting["meetingId"]
-    _held(db, meeting, days_ago=2, status="retry")
+    _held(db, meeting, queued_days_ago=2, status="retry")
 
     assert asyncio.run(outreach.run(meeting, status)) == 0
 
@@ -280,12 +293,41 @@ def test_an_email_still_on_its_way_is_left_to_the_outbox(fresh_db, monkeypatch):
     assert db.meeting_events(mid, member_id=jamie, kind="attendance_requested") == []
 
 
-def test_an_email_that_never_went_does_not_hold_the_next_one_back(fresh_db, monkeypatch):
-    """Dead and suppressed rows sent nothing. So does a row older than the floor between asks."""
+def test_an_email_delivered_late_counts_from_the_day_it_was_delivered(fresh_db, monkeypatch):
+    """Oliver was stopped for five days with an email queued, and the drain delivered it on the
+    way back up. Its key carries the day it was queued; the ask is the day it arrived."""
     db, meeting, status, jamie, _tom, _consulted, sent = _setup(fresh_db, monkeypatch, decide=False)
-    _held(db, meeting, days_ago=1, status="dead")
-    _held(db, meeting, days_ago=2, status="suppressed")
-    _held(db, meeting, days_ago=meeting_campaign.MIN_DAYS_BETWEEN_OUTREACH, status="delivered")
+    mid = meeting["meetingId"]
+    _held(db, meeting, queued_days_ago=5, status="delivered", settled_days_ago=0)
+
+    assert asyncio.run(outreach.run(meeting, status)) == 0
+
+    assert sent == []
+    assert len(db.meeting_events(mid, member_id=jamie, kind="attendance_requested")) == 1
+
+
+def test_an_email_queued_days_ago_and_still_waiting_holds_the_next_one(fresh_db, monkeypatch):
+    db, meeting, status, _jamie, _tom, _consulted, sent = _setup(
+        fresh_db, monkeypatch, decide=False
+    )
+    _held(db, meeting, queued_days_ago=5, status="retry")
+
+    assert asyncio.run(outreach.run(meeting, status)) == 0
+
+    assert sent == []
+
+
+def test_an_email_that_never_went_does_not_hold_the_next_one_back(fresh_db, monkeypatch):
+    """Dead and suppressed rows sent nothing. Neither does an ask older than the floor hold one
+    back, delivered or uncertain."""
+    floor = meeting_campaign.MIN_DAYS_BETWEEN_OUTREACH
+    db, meeting, status, _jamie, _tom, _consulted, sent = _setup(
+        fresh_db, monkeypatch, decide=False
+    )
+    _held(db, meeting, queued_days_ago=1, status="dead")
+    _held(db, meeting, queued_days_ago=2, status="suppressed")
+    _held(db, meeting, queued_days_ago=floor, status="delivered")
+    _held(db, meeting, queued_days_ago=floor + 1, status="uncertain")
 
     assert asyncio.run(outreach.run(meeting, status)) == 1
 

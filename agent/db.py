@@ -2762,6 +2762,10 @@ def outbox_by_key(idempotency_key: str) -> dict | None:
     return _outbox_repo.by_key(connect, idempotency_key)
 
 
+def outbox_by_key_prefix(prefix: str) -> list[dict]:
+    return _outbox_repo.by_key_prefix(connect, prefix)
+
+
 def pending_outbox(*, limit: int = 20, now: str | None = None) -> list[dict]:
     return _outbox_repo.pending(connect, limit=limit, now=now or _now())
 
