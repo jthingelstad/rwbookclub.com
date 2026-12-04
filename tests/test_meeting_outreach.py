@@ -9,6 +9,7 @@ attendance_request / reading_request events. The plan is stubbed so the test is 
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import timedelta
 
 from agent import clock, clubdb, identities, oliver
@@ -232,3 +233,60 @@ def test_a_failed_send_is_a_warning_in_olivers_health(fresh_db, monkeypatch):
     assert "2 of 2" in warnings[0]["body"]
     assert "jamie (attendance)" in warnings[0]["body"]
     assert "tom (reading)" in warnings[0]["body"]
+
+
+# ── an ask the outbox already holds (the drain records no request) ─────────
+
+
+def _held(db, meeting, *, days_ago, status):
+    """An outreach email for jamie from `days_ago`, left in the outbox in `status`."""
+    key = outreach.outreach_key(
+        meeting["meetingId"], "attendance", "jamie", clock.club_today() - timedelta(days=days_ago)
+    )
+    db.enqueue_outbox(
+        kind="email",
+        payload_json=json.dumps({"to": ["jamie@example.test"], "subject": "Roll call"}),
+        idempotency_key=key,
+    )
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE outbox_messages SET status = ? WHERE idempotency_key = ?", (status, key)
+        )
+
+
+def test_an_email_the_drain_delivered_is_recorded_not_sent_again(fresh_db, monkeypatch):
+    """Yesterday's send failed on the way out and the drain delivered it. The drain records no
+    request, so the status still reads "never asked": the ask is written down, and no second
+    email goes the next morning."""
+    db, meeting, status, jamie, _tom, _consulted, sent = _setup(fresh_db, monkeypatch, decide=False)
+    mid = meeting["meetingId"]
+    _held(db, meeting, days_ago=1, status="delivered")
+
+    assert asyncio.run(outreach.run(meeting, status)) == 0
+
+    assert sent == []
+    assert len(db.meeting_events(mid, member_id=jamie, kind="attendance_requested")) == 1
+    assert _warnings(db) == []
+
+
+def test_an_email_still_on_its_way_is_left_to_the_outbox(fresh_db, monkeypatch):
+    db, meeting, status, jamie, _tom, _consulted, sent = _setup(fresh_db, monkeypatch, decide=False)
+    mid = meeting["meetingId"]
+    _held(db, meeting, days_ago=2, status="retry")
+
+    assert asyncio.run(outreach.run(meeting, status)) == 0
+
+    assert sent == []
+    assert db.meeting_events(mid, member_id=jamie, kind="attendance_requested") == []
+
+
+def test_an_email_that_never_went_does_not_hold_the_next_one_back(fresh_db, monkeypatch):
+    """Dead and suppressed rows sent nothing. So does a row older than the floor between asks."""
+    db, meeting, status, jamie, _tom, _consulted, sent = _setup(fresh_db, monkeypatch, decide=False)
+    _held(db, meeting, days_ago=1, status="dead")
+    _held(db, meeting, days_ago=2, status="suppressed")
+    _held(db, meeting, days_ago=meeting_campaign.MIN_DAYS_BETWEEN_OUTREACH, status="delivered")
+
+    assert asyncio.run(outreach.run(meeting, status)) == 1
+
+    assert [s["to"][0] for s in sent] == ["jamie@example.test"]
