@@ -9,8 +9,9 @@ attendance_request / reading_request events. The plan is stubbed so the test is 
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 
-from agent import clubdb, identities, oliver
+from agent import clock, clubdb, identities, oliver
 from agent.club import meeting_campaign, meeting_rules, outreach
 
 # ── oliver.decide_outreach ──────────────────────────────────────────────────
@@ -42,8 +43,11 @@ def test_decide_outreach_ambiguous_defaults_to_reach(monkeypatch):
 # ── _run_meeting_outreach dispatch ──────────────────────────────────────────
 
 
-def _setup(fresh_db, monkeypatch, *, decide):
-    """Seed two reachable members + a fixed plan; stub the LLM + the email send. Returns helpers."""
+def _setup(fresh_db, monkeypatch, *, decide, stub_send=True):
+    """Seed two reachable members + a fixed plan; stub the LLM + the email send. Returns helpers.
+
+    With ``stub_send=False`` the real ``outbound.send`` and outbox run, and the test stubs the
+    provider instead."""
     db = fresh_db
     identities.link_member_email("jamie@example.test", "jamie")
     identities.link_member_email("tom@example.test", "tom")
@@ -86,9 +90,10 @@ def _setup(fresh_db, monkeypatch, *, decide):
     )
     monkeypatch.setattr(oliver, "compose", lambda *a, **k: "Email body.")  # no real LLM
     sent = []
-    monkeypatch.setattr(
-        outreach.outbound, "send", lambda **kw: sent.append(kw) or {"emailId": f"e{len(sent)}"}
-    )
+    if stub_send:
+        monkeypatch.setattr(
+            outreach.outbound, "send", lambda **kw: sent.append(kw) or {"emailId": f"e{len(sent)}"}
+        )
     return db, meeting, status, jamie, tom, consulted, sent
 
 
@@ -121,3 +126,109 @@ def test_dispatch_respects_oliver_waiting(fresh_db, monkeypatch):
     assert [s["to"][0] for s in sent] == ["jamie@example.test"]
     assert db.meeting_events(mid, member_id=jamie, kind="attendance_requested")
     assert db.meeting_events(mid, member_id=tom, kind="reading_requested") == []
+
+
+# ── the outbox key (issue #108) ─────────────────────────────────────────────
+
+
+def _warnings(db):
+    with db.connect() as conn:
+        return [
+            dict(r)
+            for r in conn.execute("SELECT title, body FROM activity_events WHERE kind = 'warning'")
+        ]
+
+
+def test_roll_call_goes_out_again_after_the_ask_counts_are_set_back(fresh_db, monkeypatch):
+    """Issue #108. The October roll calls were filed under the next meeting, and a correction set
+    that meeting's ask counts back to 0. The key ended in the ask count, so every morning of the
+    real two-week window took the key of an email delivered weeks before, the outbox refused the
+    newly composed body, and no member was asked. The real outbox is used here on purpose."""
+    db, meeting, status, jamie, _tom, _consulted, _sent = _setup(
+        fresh_db, monkeypatch, decide=False, stub_send=False
+    )
+    mid = meeting["meetingId"]
+    plan = [
+        {
+            "memberSlug": "jamie",
+            "memberId": jamie,
+            "member": "Jamie",
+            "kind": "attendance",
+            "mustReach": True,
+            "attendance": "pending",
+            "reading": "unknown",
+            "daysUntilMeeting": 8,
+            "daysSinceLastAsk": None,
+            "asksSoFar": 0,  # what the plan read on both mornings
+            "readingProgress": None,
+        }
+    ]
+    monkeypatch.setattr(meeting_campaign, "outreach_plan", lambda data, *, today=None: plan)
+    bodies = iter(["Can you make it?", "Checking in: can you make it?"])  # composed anew each time
+    monkeypatch.setattr(oliver, "compose", lambda *a, **k: next(bodies))
+    delivered = []
+    monkeypatch.setattr(
+        outreach.outbound.email_jmap,
+        "send_email",
+        lambda **kw: delivered.append(kw) or {"emailId": f"e{len(delivered)}"},
+    )
+    first_morning = clock.club_now()
+    monkeypatch.setattr(clock, "club_now", lambda: first_morning)
+
+    assert asyncio.run(outreach.run(meeting, status)) == 1
+
+    with db.connect() as conn:  # the correction: counts and last-asked dates back to nothing
+        conn.execute(
+            "UPDATE meeting_member_status SET attendance_asks = 0, last_asked_at = NULL "
+            "WHERE meeting_id = ?",
+            (mid,),
+        )
+    monkeypatch.setattr(clock, "club_now", lambda: first_morning + timedelta(days=28))
+
+    assert asyncio.run(outreach.run(meeting, status)) == 1
+
+    assert [d["to"] for d in delivered] == [["jamie@example.test"], ["jamie@example.test"]]
+    assert len(db.meeting_events(mid, member_id=jamie, kind="attendance_requested")) == 2
+    assert _warnings(db) == []
+
+
+def test_the_key_is_one_per_member_kind_meeting_and_club_day(fresh_db, monkeypatch):
+    """What the key still holds: the same email asked for twice in a day is one outbox row."""
+    _db, meeting, _status, _jamie, _tom, _consulted, _sent = _setup(
+        fresh_db, monkeypatch, decide=False
+    )
+    today = clock.club_today()
+    mid = meeting["meetingId"]
+
+    assert outreach.outreach_key(mid, "attendance", "jamie", today) == outreach.outreach_key(
+        mid, "attendance", "jamie", today
+    )
+    keys = {
+        outreach.outreach_key(mid, "attendance", "jamie", today),
+        outreach.outreach_key(mid, "reading", "jamie", today),
+        outreach.outreach_key(mid, "attendance", "tom", today),
+        outreach.outreach_key(mid + 1, "attendance", "jamie", today),
+        outreach.outreach_key(mid, "attendance", "jamie", today + timedelta(days=1)),
+    }
+    assert len(keys) == 5
+
+
+def test_a_failed_send_is_a_warning_in_olivers_health(fresh_db, monkeypatch):
+    """Five tracebacks a morning in oliver.err reached nobody for two weeks. One warning a run does:
+    health counts warnings in 7 days, and the morning digest reads that count."""
+    db, meeting, status, _jamie, _tom, _consulted, _sent = _setup(
+        fresh_db, monkeypatch, decide=True
+    )
+
+    def refuse(**kw):
+        raise ValueError("outbox idempotency key was reused with a different payload")
+
+    monkeypatch.setattr(outreach.outbound, "send", refuse)
+
+    assert asyncio.run(outreach.run(meeting, status)) == 0
+
+    warnings = _warnings(db)
+    assert [w["title"] for w in warnings] == ["Meeting outreach failed"]
+    assert "2 of 2" in warnings[0]["body"]
+    assert "jamie (attendance)" in warnings[0]["body"]
+    assert "tom (reading)" in warnings[0]["body"]
