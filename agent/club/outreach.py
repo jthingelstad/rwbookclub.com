@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date
+from datetime import date, timedelta
 
 from agent import clock, clubdb, corpus_read, db, identities, oliver
 from agent.club import meeting_campaign, meeting_rules
@@ -138,9 +138,29 @@ def outreach_key(meeting_id: int, kind: str, slug: str, today: date) -> str:
     outbox refuses a key it has already seen with a different body (every body is newly composed).
     When the counts for a meeting were set back to 0, each morning's kickoff took the key of an
     email delivered weeks before, so no roll call went out for a fortnight (issue #108). The run is
-    once a day, and `outreach_plan` holds the floor between asks, so the day is enough.
+    once a day; `outreach_plan` and `_earlier_intent` hold the floor between asks.
     """
     return f"email:meeting-outreach:{meeting_id}:{kind}:{slug}:{today.isoformat()}"
+
+
+# An outbox row in one of these states sent nothing and never will: a new email may go.
+_SPENT = {"dead", "suppressed"}
+
+
+def _earlier_intent(meeting_id: int, kind: str, slug: str, today: date) -> dict | None:
+    """The newest outbox row for this ask inside the floor between asks, today's included.
+
+    The member's status is not the only record of an ask. A send that fails on the way out stays in
+    the outbox and the hourly drain delivers it, and the drain records no request, so the status
+    still reads "never asked". With a key per day that would let a second email out the next
+    morning. So the outbox is read first: an email that is delivered, or still on its way, is the
+    ask.
+    """
+    for back in range(meeting_campaign.MIN_DAYS_BETWEEN_OUTREACH):
+        row = db.outbox_by_key(outreach_key(meeting_id, kind, slug, today - timedelta(days=back)))
+        if row and row["status"] not in _SPENT:
+            return row
+    return None
 
 
 async def run(meeting: dict, status: dict) -> int:
@@ -161,6 +181,21 @@ async def run(meeting: dict, status: dict) -> int:
         slug = cand["memberSlug"]
         member = corpus_read.find_member(slug)
         if not member or not identities.email_for_member(slug):
+            continue
+        earlier = await asyncio.to_thread(
+            _earlier_intent, meeting["meetingId"], cand["kind"], slug, today
+        )
+        if earlier:
+            if earlier["status"] == "delivered":
+                # Delivered by the drain after its send failed: write down the ask it was.
+                record = (
+                    db.record_attendance_request
+                    if cand["kind"] == "attendance"
+                    else db.record_reading_request
+                )
+                await asyncio.to_thread(
+                    record, meeting["meetingId"], cand["memberId"], actor="oliver", surface="email"
+                )
             continue
         reach = cand["mustReach"] or await asyncio.to_thread(oliver.decide_outreach, cand)
         if not reach:
