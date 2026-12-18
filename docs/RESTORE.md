@@ -1,14 +1,14 @@
 # Disaster recovery — rebuilding Oliver on a new Mac
 
 The goal: from a dead machine to a running Oliver in ~30 minutes. Everything below assumes the
-worst case — the old Mac is gone and all you have is GitHub + iCloud + your password manager.
+worst case — the old Mac is gone and all you have is GitHub, the AWS backup and your password manager.
 
 ## What survives a dead Mac
 
 | Thing | Where it lives |
 |---|---|
 | All code, site templates, docs | GitHub `jthingelstad/rwbookclub.com` (`main`) |
-| **The club record + Oliver's memory** (`oliver.db`) | iCloud Drive → `Oliver/backups/oliver-<date>.db.gz` (weekly, 3 kept) |
+| **The club record + Oliver's memory** (`oliver.db`) | Otto's nightly critical-state backup in S3 (projects-sysadmin `config/critical-state.toml`, label `oliver-operational`; restore per projects-sysadmin `docs/RESTORE.md`). The weekly iCloud copy is off since 2026-12-18. |
 | Secrets (`.env` values) | Your password manager (names listed in `.env.example`) |
 | The public site | Already live on GitHub Pages (`gh-pages`) — it keeps serving while you rebuild |
 | Corpus, covers, author images | Regenerated from the DB (`corpus_gen`, `enrich`) — nothing to restore |
@@ -24,10 +24,10 @@ worst case — the old Mac is gone and all you have is GitHub + iCloud + your pa
    ```
 2. **Secrets** — copy `.env.example` to `.env`, fill values from the password manager
    (Discord tokens/IDs, `ANTHROPIC_API_KEY`, `FASTMAIL_JMAP_TOKEN`, `WEBAPP_SECRET`).
-3. **Restore the database** (newest snapshot from iCloud):
+3. **Restore the database** from the newest critical-state bundle in S3 (projects-sysadmin
+   `docs/RESTORE.md`, "Catastrophic host loss"): put its `oliver-operational` database at
+   `agent/oliver.db`, then check it:
    ```bash
-   gunzip -c "$(ls -t ~/Library/Mobile\ Documents/com~apple~CloudDocs/Oliver/backups/oliver-*.db.gz | head -1)" \
-     > agent/oliver.db
    uv run --locked python -c "import sqlite3; print(sqlite3.connect('agent/oliver.db').execute('PRAGMA integrity_check').fetchone())"
    ```
 4. **Regenerate derived state** — corpus + covers/portraits:
@@ -65,12 +65,12 @@ worst case — the old Mac is gone and all you have is GitHub + iCloud + your pa
 
 ## What you lose in the worst case
 
-Recovery reaches the last successful weekly snapshot. With backups running normally, up to
-seven days of club-record changes and Oliver's conversational state can be lost; a failed or
+Recovery reaches the last successful nightly backup. With backups running normally, up to
+a day of club-record changes and Oliver's conversational state can be lost; a failed or
 missed backup can extend that window.
 
 ## Ongoing safety (already automated)
 
-- **Weekly**: gzipped snapshot → iCloud (`agent/backup.py`, scheduler-driven, 3 kept). Due seven club-local days after the last successful backup; a sleeping Mac catches up at the next scheduler tick. A failed attempt does not advance the gate.
+- **Nightly**: Otto's critical-state backup (projects-sysadmin, 04:30) copies `oliver.db` to S3. The weekly gzipped snapshot to iCloud (`agent/backup.py`) is off by default since 2026-12-18; `OLIVER_OFFSITE_BACKUP_ENABLED=1` turns it back on.
 - **Daily**: the Otto Ops morning digest reads `python -m agent.health --json` and flags a stale backup, warnings, stuck outbox deliveries and overdue or failing scheduler jobs; `check-services-running` catches a stopped Oliver within 30 minutes.
 - **On failure**: backup/enrichment problems post warnings to #oliver-log.

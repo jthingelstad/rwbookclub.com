@@ -81,7 +81,9 @@ def problems(facts: dict) -> list[str]:
     """What needs a look, in plain words. Names jobs, never a member or a warning's text."""
     found = []
     age = facts["backupAgeDays"]
-    if age is None:
+    if not config.OFFSITE_BACKUP_ENABLED:
+        pass  # Off on Otto: the nightly critical-state backup carries oliver.db to S3.
+    elif age is None:
         found.append("no offsite backup recorded")
     elif age > config.OFFSITE_BACKUP_INTERVAL_DAYS:
         found.append(f"offsite backup is {age} days old")

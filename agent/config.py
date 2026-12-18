@@ -74,9 +74,11 @@ ENRICH_SWEEP_ENABLED = os.environ.get("OLIVER_ENRICH_SWEEP_ENABLED", "1") not in
 }
 ENRICH_SWEEP_LIMIT = int(os.environ.get("OLIVER_ENRICH_SWEEP_LIMIT") or 8)
 
-# Weekly off-machine DB backup → iCloud Drive (agent/backup.py; iCloud syncs it off the Mac).
-# ON by default; the directory default is the Mac's iCloud Drive root + Oliver/backups.
-OFFSITE_BACKUP_ENABLED = os.environ.get("OLIVER_OFFSITE_BACKUP_ENABLED", "1") not in {
+# Weekly off-machine DB backup → iCloud Drive (agent/backup.py). OFF by default since 2026-12-18:
+# Otto's nightly critical-state backup (projects-sysadmin) carries oliver.db to S3, and Otto is
+# not to use iCloud Drive (Jamie: "I have no intention of Otto using iCloud disk long term… it
+# uses AWS for real backups."). Set OLIVER_OFFSITE_BACKUP_ENABLED=1 to turn it back on elsewhere.
+OFFSITE_BACKUP_ENABLED = os.environ.get("OLIVER_OFFSITE_BACKUP_ENABLED", "0") not in {
     "0",
     "false",
     "False",
