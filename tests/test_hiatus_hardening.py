@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from agent import db, health
+from agent import config, db, health
 from agent.enrich import loop as enrich_loop
 
 
@@ -130,7 +130,8 @@ def test_healthy_facts_have_no_problems(fresh_db):
     assert health.problems(facts) == []
 
 
-def test_problems_name_a_stale_backup_and_count_warnings_without_their_text(fresh_db):
+def test_problems_name_a_stale_backup_and_count_warnings_without_their_text(fresh_db, monkeypatch):
+    monkeypatch.setattr(config, "OFFSITE_BACKUP_ENABLED", True)
     fresh_db.set_job_state("offsite_backup", {"date": "2026-06-20", "file": "old.gz"})
     fresh_db.add_activity("warning", "Something broke for a member", "details")
     found = health.problems(health.snapshot())
@@ -140,10 +141,32 @@ def test_problems_name_a_stale_backup_and_count_warnings_without_their_text(fres
 
 
 @pytest.mark.parametrize(("backup_date", "stale"), [("2026-06-22", False), ("2026-06-21", True)])
-def test_backup_freshness_matches_weekly_cadence(fresh_db, backup_date, stale):
+def test_backup_freshness_matches_weekly_cadence(fresh_db, monkeypatch, backup_date, stale):
+    monkeypatch.setattr(config, "OFFSITE_BACKUP_ENABLED", True)
     fresh_db.set_job_state("offsite_backup", {"date": backup_date, "file": "snapshot.gz"})
     found = health.problems(health.snapshot())
     assert any(p.startswith("offsite backup is") for p in found) is stale
+
+
+def test_backup_off_is_not_a_problem(fresh_db, monkeypatch):
+    # Off on Otto since 2026-12-18: the nightly critical-state backup carries oliver.db to S3.
+    monkeypatch.setattr(config, "OFFSITE_BACKUP_ENABLED", False)
+    fresh_db.set_job_state("offsite_backup", {"date": "2026-01-01", "file": "old.gz"})
+    assert not any("offsite backup" in p for p in health.problems(health.snapshot()))
+    fresh_db.set_job_state("offsite_backup", {})
+    assert not any("offsite backup" in p for p in health.problems(health.snapshot()))
+
+
+def test_offsite_backup_is_off_by_default(monkeypatch):
+    import importlib
+
+    monkeypatch.delenv("OLIVER_OFFSITE_BACKUP_ENABLED", raising=False)
+    reloaded = importlib.reload(config)
+    try:
+        assert reloaded.OFFSITE_BACKUP_ENABLED is False
+    finally:
+        monkeypatch.undo()
+        importlib.reload(config)
 
 
 def test_json_command_prints_facts_and_problems_and_carries_no_titles(fresh_db, capsys):
