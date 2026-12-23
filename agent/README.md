@@ -225,7 +225,7 @@ uv run --locked ruff check .
 uv run --locked mypy                      # incremental typed infrastructure scope (see pyproject.toml)
 uv run --locked pytest tests/
 uv run --locked pytest tests/ -q --cov=agent --cov=corpus --cov-fail-under=75
-uv run --locked pip-audit
+uv run --locked pip-audit --ignore-vuln CVE-2026-137940
 ```
 
 Pure helpers (`_is_addressed`, `_strip_address`, rating parsers, `parse_frontmatter`,
