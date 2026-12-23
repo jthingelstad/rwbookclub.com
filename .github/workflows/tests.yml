@@ -26,8 +26,11 @@ jobs:
         run: uv run --locked ruff format --check .
       - name: Static types (incremental scope)
         run: uv run --locked mypy
+      # CVE-2026-137940 is in Pillow's ImageMath, which nothing here calls, and no
+      # release fixes it yet (2026-12-23, Pillow 13.0.0). Drop the exception, here, in
+      # AGENT-TEAM/scripts/verify.sh and in agent/README.md, when one does.
       - name: Audit locked Python environment
-        run: uv run --locked pip-audit
+        run: uv run --locked pip-audit --ignore-vuln CVE-2026-137940
       - name: Tests with coverage floor
         run: uv run --locked pytest tests/ -q --cov=agent --cov=corpus --cov-report=term-missing:skip-covered --cov-fail-under=75
 

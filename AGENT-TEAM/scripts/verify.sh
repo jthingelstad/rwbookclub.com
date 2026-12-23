@@ -9,7 +9,7 @@ cd "$repo_root"
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked mypy
-uv run --locked pip-audit
+uv run --locked pip-audit --ignore-vuln CVE-2026-137940
 uv run --locked pytest tests/ -q --cov=agent --cov=corpus \
   --cov-report=term-missing:skip-covered --cov-fail-under=75
 
