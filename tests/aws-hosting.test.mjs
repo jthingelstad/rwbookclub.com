@@ -40,6 +40,14 @@ test('directory URLs serve index.html; a bare path gets its slash; files pass', 
   assert.equal(request('/', { host: 'd111111abcdef8.cloudfront.net' }).uri, '/index.html');
 });
 
+test('a bare path never redirects to another host', () => {
+  // A browser reads a Location of "//example.com/x/" as another site.
+  assert.equal(request('//example.com/x').headers.location.value, '/example.com/x/');
+  assert.equal(request('///example/x').headers.location.value, '/example/x/');
+  assert.equal(request('/\\example.com/x', { querystring: { a: { value: '1' } } }).headers.location.value, '/example.com/x/?a=1');
+  assert.equal(request('//example.com/x', { host: 'www.rwbookclub.com' }).headers.location.value, 'https://rwbookclub.com//example.com/x');
+});
+
 test('every kind of file the build writes has its own type', () => {
   assert.equal(contentTypeFor('index.html'), 'text/html; charset=utf-8');
   assert.equal(contentTypeFor('feed.xml'), 'application/xml; charset=utf-8');

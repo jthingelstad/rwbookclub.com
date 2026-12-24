@@ -30,7 +30,9 @@ function handler(event) {
   var host = request.headers && request.headers.host ? request.headers.host.value.toLowerCase() : '';
   if (host.indexOf('www.') === 0) return moved(APEX + uri + search(request.querystring));
   var bare = !uri.endsWith('/') && uri.split('/').pop().indexOf('.') === -1;
-  if (bare) return moved(uri + '/' + search(request.querystring));
+  // A relative Location that starts with two slashes (or a slash and a backslash) names another host
+  // to a browser, so the slash form of "//example.com/x" is sent as one leading slash.
+  if (bare) return moved(uri.replace(/^[\\/\\\\]+/, '/') + '/' + search(request.querystring));
   if (uri.endsWith('/')) request.uri = uri + 'index.html';
   return request;
 }
